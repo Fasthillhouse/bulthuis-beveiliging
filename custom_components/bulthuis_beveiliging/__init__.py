@@ -1,0 +1,161 @@
+"""Bulthuis Beveiliging: gebruikers verwijderen of herstellen met controle op de server.
+
+- verwijderen: alleen met het wachtwoord van die gebruiker
+- wachtwoord resetten: alleen met een tweestapscode van die gebruiker (geen tweestap ingesteld = mag zonder)
+- tweestap resetten (telefoon kwijt): alleen met het wachtwoord van die gebruiker
+Het tweestap-geheim verlaat de server nooit. Na MAX_FOUT foute pogingen gaat het account SLOT seconden op slot.
+"""
+from __future__ import annotations
+
+import time
+
+import voluptuous as vol
+
+from homeassistant.auth.providers.homeassistant import InvalidAuth, async_get_provider
+from homeassistant.components import websocket_api
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+
+from .const import BEHEER, DOMAIN, MAX_FOUT, SLOT
+
+FOUT: dict[str, list[float]] = {}  # user_id -> [aantal, slot_tot]
+
+
+def _naam(user) -> str | None:
+    for cred in user.credentials:
+        if cred.auth_provider_type == "homeassistant":
+            return cred.data.get("username")
+    return None
+
+
+def _op_slot(uid: str) -> bool:
+    f = FOUT.get(uid)
+    return bool(f and f[1] > time.time())
+
+
+def _fout(uid: str) -> None:
+    f = FOUT.setdefault(uid, [0, 0])
+    f[0] += 1
+    if f[0] >= MAX_FOUT:
+        FOUT[uid] = [0, time.time() + SLOT]
+
+
+async def _doel(hass: HomeAssistant, connection, msg):
+    """Zoek de gebruiker op en controleer of hij aangepast mag worden."""
+    user = await hass.auth.async_get_user(msg["user_id"])
+    if user is None or user.system_generated:
+        connection.send_error(msg["id"], "not_found", "Gebruiker niet gevonden")
+        return None
+    if (_naam(user) == BEHEER or user.is_owner) and connection.user.id != user.id:
+        connection.send_error(msg["id"], "protected", "Dit account kan niet aangepast worden")
+        return None
+    if _op_slot(user.id):
+        connection.send_error(msg["id"], "locked", "Te veel foute pogingen, probeer het over een kwartier opnieuw")
+        return None
+    return user
+
+
+async def _ww_ok(hass: HomeAssistant, user, password: str) -> bool:
+    naam = _naam(user)
+    if not naam:
+        return False
+    try:
+        await async_get_provider(hass).async_validate_login(naam, password)
+    except InvalidAuth:
+        _fout(user.id)
+        return False
+    FOUT.pop(user.id, None)
+    return True
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/status", vol.Required("user_id"): str})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_status(hass, connection, msg):
+    """Heeft deze gebruiker een wachtwoord en tweestap, en mag hij aangepast worden?"""
+    user = await hass.auth.async_get_user(msg["user_id"])
+    if user is None:
+        connection.send_error(msg["id"], "not_found", "Gebruiker niet gevonden")
+        return
+    totp = hass.auth.get_auth_mfa_module("totp")
+    connection.send_result(msg["id"], {
+        "password": _naam(user) is not None,
+        "mfa": bool(totp and await totp.async_is_user_setup(user.id)),
+        "protected": (_naam(user) == BEHEER or user.is_owner) and connection.user.id != user.id,
+        "locked": _op_slot(user.id),
+    })
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/delete_user", vol.Required("user_id"): str, vol.Required("password"): str})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_delete_user(hass, connection, msg):
+    """Gebruiker verwijderen met zijn eigen wachtwoord."""
+    if (user := await _doel(hass, connection, msg)) is None:
+        return
+    if user.id == connection.user.id:
+        connection.send_error(msg["id"], "self", "Je kunt jezelf niet verwijderen")
+        return
+    if not await _ww_ok(hass, user, msg["password"]):
+        connection.send_error(msg["id"], "invalid_password", "Wachtwoord klopt niet")
+        return
+    await hass.auth.async_remove_user(user)
+    connection.send_result(msg["id"], {"ok": True})
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/reset_password", vol.Required("user_id"): str, vol.Optional("code", default=""): str, vol.Required("new_password"): str})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_reset_password(hass, connection, msg):
+    """Nieuw wachtwoord, alleen met een tweestapscode van die gebruiker (geen tweestap = mag zonder)."""
+    if (user := await _doel(hass, connection, msg)) is None:
+        return
+    naam = _naam(user)
+    if not naam:
+        connection.send_error(msg["id"], "no_password", "Deze gebruiker heeft geen wachtwoord")
+        return
+    totp = hass.auth.get_auth_mfa_module("totp")
+    if totp and await totp.async_is_user_setup(user.id):
+        if not await totp.async_validate(user.id, {"code": msg["code"]}):
+            _fout(user.id)
+            connection.send_error(msg["id"], "invalid_code", "Tweestapscode klopt niet")
+            return
+    if len(msg["new_password"]) < 14:
+        connection.send_error(msg["id"], "weak", "Wachtwoord te kort")
+        return
+    FOUT.pop(user.id, None)
+    await async_get_provider(hass).async_change_password(naam, msg["new_password"])
+    connection.send_result(msg["id"], {"ok": True})
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/reset_mfa", vol.Required("user_id"): str, vol.Required("password"): str})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_reset_mfa(hass, connection, msg):
+    """Tweestap uitzetten (telefoon kwijt), alleen met het wachtwoord van die gebruiker."""
+    if (user := await _doel(hass, connection, msg)) is None:
+        return
+    if not await _ww_ok(hass, user, msg["password"]):
+        connection.send_error(msg["id"], "invalid_password", "Wachtwoord klopt niet")
+        return
+    await hass.auth.async_disable_user_mfa(user, "totp")
+    connection.send_result(msg["id"], {"ok": True})
+
+
+@callback
+def _registreer(hass: HomeAssistant) -> None:
+    for cmd in (ws_status, ws_delete_user, ws_reset_password, ws_reset_mfa):
+        websocket_api.async_register_command(hass, cmd)
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Commando's registreren."""
+    if not hass.data.get(DOMAIN):
+        _registreer(hass)
+        hass.data[DOMAIN] = True
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Niets om op te ruimen (commando's blijven tot een herstart)."""
+    return True

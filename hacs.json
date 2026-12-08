@@ -1,0 +1,7 @@
+{
+  "name": "Bulthuis Beveiliging",
+  "render_readme": true,
+  "homeassistant": "2026.9.0",
+  "zip_release": true,
+  "filename": "bulthuis_beveiliging.zip"
+}

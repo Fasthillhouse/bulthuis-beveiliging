@@ -1,0 +1,26 @@
+name: Release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versie in manifest zetten
+        run: |
+          V="1.0.${{ github.run_number }}"
+          python3 - "$V" <<'PY'
+          import json, sys
+          p = 'custom_components/bulthuis_beveiliging/manifest.json'
+          m = json.load(open(p)); m['version'] = sys.argv[1]; json.dump(m, open(p, 'w'), indent=2)
+          PY
+          cd custom_components/bulthuis_beveiliging && zip -r -q ../../bulthuis_beveiliging.zip .
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="v1.0.${{ github.run_number }}"
+          gh release create "$V" bulthuis_beveiliging.zip --title "$V" --notes "${{ github.event.head_commit.message }}"
