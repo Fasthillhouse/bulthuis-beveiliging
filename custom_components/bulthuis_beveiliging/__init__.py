@@ -3,7 +3,7 @@
 - verwijderen: alleen met het wachtwoord van die gebruiker
 - wachtwoord resetten: alleen met een tweestapscode van die gebruiker (geen tweestap ingesteld = mag zonder)
 - tweestap resetten (telefoon kwijt): alleen met het wachtwoord van die gebruiker
-Het tweestap-geheim verlaat de server nooit. Na MAX_FOUT foute pogingen gaat het account SLOT seconden op slot.
+Het tweestap-geheim verlaat de server nooit. Daarnaast: updater voor dashboard en integratie (update.py). Na MAX_FOUT foute pogingen gaat het account SLOT seconden op slot.
 """
 from __future__ import annotations
 
@@ -149,13 +149,19 @@ def _registreer(hass: HomeAssistant) -> None:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Commando's registreren."""
+    """Commando's registreren en de updater starten."""
     if not hass.data.get(DOMAIN):
         _registreer(hass)
         hass.data[DOMAIN] = True
+    await hass.config_entries.async_forward_entry_setups(entry, ["update"])
+    entry.async_on_unload(entry.add_update_listener(_opties_gewijzigd))
     return True
+
+
+async def _opties_gewijzigd(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Niets om op te ruimen (commando's blijven tot een herstart)."""
-    return True
+    """Updater stoppen (de websocket-commando's blijven tot een herstart)."""
+    return await hass.config_entries.async_unload_platforms(entry, ["update"])

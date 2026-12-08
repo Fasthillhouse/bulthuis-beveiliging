@@ -1,1 +1,9 @@
-{"config": {"step": {"user": {"title": "Bulthuis Beveiliging", "description": "Veilig gebruikers verwijderen en herstellen vanaf het dashboard."}}, "abort": {"already_configured": "Is al toegevoegd."}}}
+{
+  "config": {
+    "step": {"user": {"title": "Bulthuis Beveiliging", "description": "Veilig gebruikers verwijderen en herstellen vanaf het dashboard, en updates van Bulthuis Smart Home.", "data": {"github_token": "Update-sleutel (GitHub, alleen lezen)", "auto_update": "'s Nachts vanzelf bijwerken (met back-up)"}}},
+    "abort": {"already_configured": "Is al toegevoegd."}
+  },
+  "options": {
+    "step": {"init": {"title": "Updates", "description": "De update-sleutel krijg je van Bulthuis. Zonder sleutel zoekt de integratie niet naar updates.", "data": {"github_token": "Update-sleutel (GitHub, alleen lezen)", "auto_update": "'s Nachts vanzelf bijwerken (met back-up)"}}}
+  }
+}
