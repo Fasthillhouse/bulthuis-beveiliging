@@ -145,57 +145,6 @@ async def ws_reset_mfa(hass, connection, msg):
     connection.send_result(msg["id"], {"ok": True})
 
 
-# koppelingen die het dashboard zelf mag installeren (vaste lijst: domein → openbare GitHub-repo)
-KOPPELINGEN = {"afvalbeheer": "pippyn/Home-Assistant-Sensor-Afvalbeheer"}
-
-
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/install_custom", vol.Required("domain"): vol.In(list(KOPPELINGEN))})
-@websocket_api.require_admin
-@websocket_api.async_response
-async def ws_install_custom(hass, connection, msg):
-    """Een koppeling uit de vaste lijst downloaden naar custom_components (daarna herstarten)."""
-    import io  # noqa: PLC0415
-    from pathlib import Path  # noqa: PLC0415
-    import shutil  # noqa: PLC0415
-    import zipfile  # noqa: PLC0415
-
-    from homeassistant.helpers.aiohttp_client import async_get_clientsession  # noqa: PLC0415
-
-    dom, repo = msg["domain"], KOPPELINGEN[msg["domain"]]
-    s = async_get_clientsession(hass)
-    try:
-        async with s.get(f"https://api.github.com/repos/{repo}/releases/latest", headers={"User-Agent": "Bulthuis"}, timeout=30) as r:
-            tag = (await r.json())["tag_name"]
-        async with s.get(f"https://api.github.com/repos/{repo}/zipball/{tag}", headers={"User-Agent": "Bulthuis"}, timeout=120) as r:
-            if r.status != 200:
-                raise ValueError(f"download {r.status}")
-            data = await r.read()
-    except Exception as err:  # noqa: BLE001
-        connection.send_error(msg["id"], "download", f"Downloaden lukte niet: {err}")
-        return
-    dest = Path(hass.config.path("custom_components", dom))
-
-    def _uitpakken() -> None:
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            pre = next(n for n in z.namelist() if n.rstrip("/").endswith(f"custom_components/{dom}"))
-            tmp = dest.with_name(f".{dom}.nieuw")
-            shutil.rmtree(tmp, ignore_errors=True)
-            for n in z.namelist():
-                if n.startswith(pre) and not n.endswith("/"):
-                    out = tmp / n[len(pre):].lstrip("/")
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    out.write_bytes(z.read(n))
-            shutil.rmtree(dest, ignore_errors=True)
-            tmp.rename(dest)
-
-    try:
-        await hass.async_add_executor_job(_uitpakken)
-    except Exception as err:  # noqa: BLE001
-        connection.send_error(msg["id"], "install", f"Installeren lukte niet: {err}")
-        return
-    connection.send_result(msg["id"], {"domain": dom, "version": tag, "restart": True})
-
-
 async def _wall(hass: HomeAssistant) -> set:
     """Wallpanel-accounts (alleen Bulthuis Beheer zet deze aan)."""
     from homeassistant.helpers.storage import Store  # noqa: PLC0415
@@ -228,7 +177,7 @@ async def ws_wallpanel_set(hass, connection, msg):
 
 @callback
 def _registreer(hass: HomeAssistant) -> None:
-    for cmd in (ws_status, ws_delete_user, ws_reset_password, ws_reset_mfa, ws_install_custom, ws_wallpanel_set):
+    for cmd in (ws_status, ws_delete_user, ws_reset_password, ws_reset_mfa, ws_wallpanel_set):
         websocket_api.async_register_command(hass, cmd)
 
 
