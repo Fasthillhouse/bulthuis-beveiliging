@@ -3,7 +3,7 @@
 - verwijderen: alleen met het wachtwoord van die gebruiker
 - wachtwoord resetten: alleen met een tweestapscode van die gebruiker (geen tweestap ingesteld = mag zonder)
 - tweestap resetten (telefoon kwijt): alleen met het wachtwoord van die gebruiker
-Het tweestap-geheim verlaat de server nooit. Daarnaast: updater voor dashboard en integratie (update.py). Na MAX_FOUT foute pogingen gaat het account SLOT seconden op slot.
+Het tweestap-geheim verlaat de server nooit. Daarnaast: updater voor dashboard en integratie (update.py) en frame_check voor de Internetbrowser-add-on. Na MAX_FOUT foute pogingen gaat het account SLOT seconden op slot.
 """
 from __future__ import annotations
 
@@ -175,9 +175,67 @@ async def ws_wallpanel_set(hass, connection, msg):
     connection.send_result(msg["id"], {"wallpanel": msg["on"]})
 
 
+def _publiek(host: str) -> bool:
+    """Alleen openbare adressen controleren (geen thuisnetwerk of HA zelf opvragen via de server)."""
+    import ipaddress
+    import socket
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            return False
+    return True
+
+
+def _mag_inbedden(headers) -> bool:
+    for xfo in headers.getall("X-Frame-Options", []):
+        if xfo.strip().lower() in ("deny", "sameorigin"):
+            return False
+    for csp in headers.getall("Content-Security-Policy", []):
+        for deel in csp.split(";"):
+            woorden = deel.strip().split()
+            if woorden and woorden[0].lower() == "frame-ancestors" and "*" not in woorden[1:]:
+                return False
+    return True
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/frame_check", vol.Required("url"): str})
+@websocket_api.async_response
+async def ws_frame_check(hass, connection, msg):
+    """Internetbrowser: mag deze site binnen het dashboard (iframe) laden? Volgt max. 5 doorverwijzingen."""
+    from urllib.parse import urljoin, urlparse
+
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+    url = msg["url"]
+    sessie = async_get_clientsession(hass)
+    for _ in range(6):
+        u = urlparse(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            connection.send_result(msg["id"], {"ok": False, "url": url, "reden": "adres"})
+            return
+        if not await hass.async_add_executor_job(_publiek, u.hostname):
+            connection.send_result(msg["id"], {"ok": False, "url": url, "reden": "lokaal"})
+            return
+        try:
+            async with sessie.get(url, allow_redirects=False, timeout=8, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36"}) as r:
+                if r.status in (301, 302, 303, 307, 308) and r.headers.get("Location"):
+                    url = urljoin(url, r.headers["Location"])
+                    continue
+                connection.send_result(msg["id"], {"ok": _mag_inbedden(r.headers), "url": url})
+                return
+        except Exception:  # noqa: BLE001 - site onbereikbaar: dashboard probeert het gewoon
+            connection.send_result(msg["id"], {"ok": True, "url": url, "reden": "onbekend"})
+            return
+    connection.send_result(msg["id"], {"ok": False, "url": url, "reden": "doorverwijzingen"})
+
+
 @callback
 def _registreer(hass: HomeAssistant) -> None:
-    for cmd in (ws_status, ws_delete_user, ws_reset_password, ws_reset_mfa, ws_wallpanel_set):
+    for cmd in (ws_status, ws_delete_user, ws_reset_password, ws_reset_mfa, ws_wallpanel_set, ws_frame_check):
         websocket_api.async_register_command(hass, cmd)
 
 
