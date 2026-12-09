@@ -19,6 +19,7 @@ from homeassistant.core import HomeAssistant, callback
 from .const import BEHEER, DOMAIN, MAX_FOUT, SLOT
 
 FOUT: dict[str, list[float]] = {}  # user_id -> [aantal, slot_tot]
+WALL_KEY = "wallpanel"  # in hass.data[DOMAIN + "_store"]: set met user_id's die alleen lokaal mogen en geen tweestap hoeven
 
 
 def _naam(user) -> str | None:
@@ -78,7 +79,9 @@ async def ws_status(hass, connection, msg):
         connection.send_error(msg["id"], "not_found", "Gebruiker niet gevonden")
         return
     totp = hass.auth.get_auth_mfa_module("totp")
+    wall = await _wall(hass)
     connection.send_result(msg["id"], {
+        "wallpanel": user.id in wall and user.local_only,
         "password": _naam(user) is not None,
         "mfa": bool(totp and await totp.async_is_user_setup(user.id)),
         "protected": (_naam(user) == BEHEER or user.is_owner) and connection.user.id != user.id,
@@ -193,9 +196,39 @@ async def ws_install_custom(hass, connection, msg):
     connection.send_result(msg["id"], {"domain": dom, "version": tag, "restart": True})
 
 
+async def _wall(hass: HomeAssistant) -> set:
+    """Wallpanel-accounts (alleen Bulthuis Beheer zet deze aan)."""
+    from homeassistant.helpers.storage import Store  # noqa: PLC0415
+
+    d = hass.data.setdefault(DOMAIN + "_store", {})
+    if "store" not in d:
+        d["store"] = Store(hass, 1, DOMAIN)
+        d[WALL_KEY] = set(((await d["store"].async_load()) or {}).get(WALL_KEY, []))
+    return d[WALL_KEY]
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/wallpanel_set", vol.Required("user_id"): str, vol.Required("on"): bool})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_wallpanel_set(hass, connection, msg):
+    """Account als wallpanel markeren: alleen lokaal en geen verplichte tweestap. Mag alleen Bulthuis Beheer."""
+    if _naam(connection.user) != BEHEER:
+        connection.send_error(msg["id"], "protected", "Alleen Bulthuis Beheer mag wallpanel-accounts instellen")
+        return
+    user = await hass.auth.async_get_user(msg["user_id"])
+    if user is None or user.system_generated or _naam(user) == BEHEER:
+        connection.send_error(msg["id"], "not_found", "Gebruiker niet gevonden")
+        return
+    wall = await _wall(hass)
+    (wall.add if msg["on"] else wall.discard)(user.id)
+    await hass.auth.async_update_user(user, local_only=msg["on"])
+    await hass.data[DOMAIN + "_store"]["store"].async_save({WALL_KEY: sorted(wall)})
+    connection.send_result(msg["id"], {"wallpanel": msg["on"]})
+
+
 @callback
 def _registreer(hass: HomeAssistant) -> None:
-    for cmd in (ws_status, ws_delete_user, ws_reset_password, ws_reset_mfa, ws_install_custom):
+    for cmd in (ws_status, ws_delete_user, ws_reset_password, ws_reset_mfa, ws_install_custom, ws_wallpanel_set):
         websocket_api.async_register_command(hass, cmd)
 
 
